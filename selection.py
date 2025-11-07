@@ -9,7 +9,9 @@ from tqdm import tqdm
 import time
 import torch
 import torch.nn.functional as F
-
+import os
+import csv
+from lmsim.metrics import CAPA
 # from irt import *
 from irt import estimate_ability_parameters
 
@@ -25,6 +27,39 @@ from utils import (
 # from irt import get_irt_params, get_irt_weights
 # from utils import prepare_data, prepare_and_split_data, create_predictions, create_responses
 from copy import copy
+
+
+
+
+def _lm_sim_pairwise(preds, gt):
+    """Compute pairwise CAPA similarity matrix from preds and ground-truth labels.
+
+    preds: np.array shape (n_models, n_samples, n_classes)
+    gt: iterable of length n_samples with integer class indices
+    Returns: sim matrix (n_models, n_models)
+    """
+    if gt is None:
+        raise ValueError("gt (ground-truth labels) must be provided for CAPA-based similarity")
+    n_models = preds.shape[0]
+    sim = np.eye(n_models, dtype=float)
+    # prepare per-model outputs: list of per-sample 1D arrays (softmax probs)
+    outputs = []
+    for i in range(n_models):
+        t = torch.Tensor(preds[i])
+        probs = get_probs(t).numpy()
+        outputs.append([probs[s] for s in range(probs.shape[0])])
+
+    for i in range(n_models):
+        for j in range(i + 1, n_models):
+            capa = CAPA()
+            k = capa.compute_k(outputs[i], outputs[j], gt)
+            try:
+                val = float(k)
+            except Exception:
+                val = 0.0
+            sim[i, j] = val
+            sim[j, i] = val
+    return sim
 
 
 def get_random(
@@ -161,20 +196,333 @@ def jsd(logits):
 
 
 def get_disagreement_scores(
-    predictions_train, n_guiding_models, disagreement_type="pds"
+    predictions_train,
+    n_guiding_models,
+    disagreement_type="pds",
+    protocol="default",
+    leaderboard_csv_path=None,
+    model_names=None,
+    gt=None,
 ):
-    if n_guiding_models is not None:
-        guiding_models_indices = np.random.choice(
-            predictions_train.shape[0], n_guiding_models, replace=False
-        )
-        predictions_train = predictions_train[guiding_models_indices, ...]
-    if disagreement_type == "pds":
-        scores_per_sample = pds(torch.Tensor(predictions_train))
-    elif disagreement_type == "jsd":
-        scores_per_sample = jsd(torch.Tensor(predictions_train))
+    """
+    Compute disagreement scores across models.
+
+    Parameters:
+    - predictions_train: np.array (num_models, num_samples, num_classes)
+    - n_guiding_models: optional int to randomly sample guiding models (only used in 'default' protocol)
+    - disagreement_type: 'pds' or 'jsd'
+    - protocol: 'default' or 'group_source_arch'
+    - leaderboard_csv_path: optional path to CSV with model metadata (used by group protocol)
+    - model_names: optional list of model identifier strings aligned to predictions_train order
+
+    Returns:
+    - numpy array of disagreement scores per sample
+
+    Notes:
+    - For 'group_source_arch' protocol we group models by (source, architecture) where
+      source is inferred from the part before '/' in the model name and architecture is
+      taken from the CSV 'Architecture' column (if CSV provided) or from an optional
+      provided `model_names` mapping where each name can include architecture after '||'
+      (not enforced here). If groups have size <= 1 they are ignored for grouping.
+    """
+
+    # quick helper to compute disagreement of a subset (expects numpy array)
+    def _score_for_subset(sub_preds):
+        if disagreement_type == "pds":
+            return pds(torch.Tensor(sub_preds)).numpy()
+        elif disagreement_type == "jsd":
+            return jsd(torch.Tensor(sub_preds)).numpy()
+        else:
+            raise ValueError(f"Disagreement type {disagreement_type} not supported")
+
+    # helper: ensure numpy array and softmaxed probabilities flattened per model
+    def _probs_flat(preds_subset):
+        # preds_subset: numpy array (n_models, n_samples, n_classes)
+        t = torch.Tensor(preds_subset)
+        probs = get_probs(t).numpy()
+        # flatten per-model into vector (n_samples * n_classes)
+        return probs.reshape(probs.shape[0], -1)
+
+    # helper: compute most similar pair (indices are global indices into predictions_train)
+    def _most_similar_pair_from_indices(idxs, metric="euclidean"):
+        if len(idxs) < 2:
+            return None
+        subset = predictions_train[idxs, ...]
+        # use lm-sim CAPA: requires gt
+        sim = _lm_sim_pairwise(subset, gt)
+        dists = 1.0 - sim
+        np.fill_diagonal(dists, np.inf)
+        i, j = np.unravel_index(np.argmin(dists), dists.shape)
+        return (idxs[i], idxs[j])
+
+    # helper: get top-k most similar pairs across all models
+    def _top_k_pairs(k=5, metric="euclidean"):
+        n = predictions_train.shape[0]
+        if n < 2:
+            return []
+        subset = predictions_train
+        sim = _lm_sim_pairwise(subset, gt)
+        dists = 1.0 - sim
+
+        pairs = []
+        # only consider i < j
+        iu = np.triu_indices(n, k=1)
+        flat_d = dists[iu]
+        order = np.argsort(flat_d)
+        for idx in order[:k]:
+            i = iu[0][idx]
+            j = iu[1][idx]
+            pairs.append((i, j))
+        return pairs
+
+    # Default protocol: as before
+    if protocol == "default":
+        preds = predictions_train
+        if n_guiding_models is not None:
+            guiding_models_indices = np.random.choice(
+                predictions_train.shape[0], n_guiding_models, replace=False
+            )
+            preds = predictions_train[guiding_models_indices, ...]
+        scores_per_sample = _score_for_subset(preds)
+        print("MEAN DISAGREEMENT:", scores_per_sample.mean())
+        return scores_per_sample
+
+    # Group-by source+architecture protocol (average across groups using all models in each group)
+    elif protocol == "group_source_arch":
+        # try to obtain model names / metadata aligned to predictions_train order
+        names = None
+        archs = None
+
+        names = []
+        archs = []
+        with open(leaderboard_csv_path, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            # canonical column names in the provided CSV: 'Model' and 'Architecture'
+            for row in reader:
+                names.append(row.get("Model", ""))
+                archs.append(row.get("Architecture", ""))
+
+
+        # Build groups: key = (source, architecture)
+        groups = {}
+        for idx in range(predictions_train.shape[0]):
+            full_name = names[idx] if names is not None and idx < len(names) else ""
+            source = full_name.split("/")[0] if "/" in full_name else ""
+            architecture = archs[idx] if archs is not None and idx < len(archs) else ""
+            key = (source, architecture)
+            groups.setdefault(key, []).append(idx)
+
+        group_scores = []
+        for key, idxs in groups.items():
+            # include groups of any size; compute disagreement using all models in the group
+            subset = predictions_train[idxs, ...]
+            sc = _score_for_subset(subset)  # shape: (num_samples,)
+            group_scores.append(sc)
+
+        if len(group_scores) == 0:
+            # no groups -> fallback
+            print("No groups found; falling back to default disagreement computation")
+            return get_disagreement_scores(
+                predictions_train, n_guiding_models, disagreement_type, protocol="default", gt=gt
+            )
+
+        # stack and average across groups
+        group_scores = np.stack(group_scores, axis=0)  # (n_groups, n_samples)
+        scores_per_sample = group_scores.mean(axis=0)
+        print("MEAN DISAGREEMENT (group_source_arch avg):", scores_per_sample.mean())
+        return scores_per_sample
+    
+    elif protocol == "group_arch_source":
+        # try to obtain model names / metadata aligned to predictions_train order
+        names = None
+        archs = None
+
+        names = []
+        archs = []
+        with open(leaderboard_csv_path, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            # canonical column names in the provided CSV: 'Model' and 'Architecture'
+            for row in reader:
+                names.append(row.get("Model", ""))
+                archs.append(row.get("Architecture", ""))
+
+
+        # Build groups: key = (source, architecture)
+        groups = {}
+        for idx in range(predictions_train.shape[0]):
+            full_name = names[idx] if names is not None and idx < len(names) else ""
+            source = full_name.split("/")[0] if "/" in full_name else ""
+            architecture = archs[idx] if archs is not None and idx < len(archs) else ""
+            key = (architecture, source)
+            groups.setdefault(key, []).append(idx)
+
+        group_scores = []
+        for key, idxs in groups.items():
+            # include groups of any size; compute disagreement using all models in the group
+            subset = predictions_train[idxs, ...]
+            sc = _score_for_subset(subset)  # shape: (num_samples,)
+            group_scores.append(sc)
+
+        if len(group_scores) == 0:
+            # no groups -> fallback
+            print("No groups found; falling back to default disagreement computation")
+            return get_disagreement_scores(
+                predictions_train, n_guiding_models, disagreement_type, protocol="default", gt=gt
+            )
+
+        # stack and average across groups
+        group_scores = np.stack(group_scores, axis=0)  # (n_groups, n_samples)
+        scores_per_sample = group_scores.mean(axis=0)
+        print("MEAN DISAGREEMENT (group_source_arch avg):", scores_per_sample.mean())
+        return scores_per_sample
+
+    # Group-by source average across groups (use all models in each group)
+    elif protocol == "group_source_avg":
+        names = None
+        archs = None
+
+        names = []
+        archs = []
+        with open(leaderboard_csv_path, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                names.append(row.get("Model", ""))
+                archs.append(row.get("Architecture", ""))
+        
+
+        groups = {}
+        # iterate over actual model indices to avoid CSV/model-length mismatch
+        n_models = predictions_train.shape[0]
+        for idx in range(n_models):
+            full_name = names[idx] if names is not None and idx < len(names) else ""
+            source = full_name.split("/")[0] if "/" in full_name else ""
+            key = (source,)
+            groups.setdefault(key, []).append(idx)
+
+        group_scores = []
+        for key, idxs in groups.items():
+            subset = predictions_train[idxs, ...]
+            sc = _score_for_subset(subset)
+            group_scores.append(sc)
+
+        if len(group_scores) == 0:
+            print("No groups found; falling back to default")
+            return get_disagreement_scores(predictions_train, n_guiding_models, disagreement_type, protocol="default", gt=gt)
+
+        group_scores = np.stack(group_scores, axis=0)
+        scores_per_sample = group_scores.mean(axis=0)
+        print("MEAN DISAGREEMENT (group_source_avg):", scores_per_sample.mean())
+        return scores_per_sample
+
+    # Group-by architecture average across groups (use all models in each group)
+    elif protocol == "group_arch_avg":
+        names = None
+        archs = None
+
+        names = []
+        archs = []
+        with open(leaderboard_csv_path, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                names.append(row.get("Model", ""))
+                archs.append(row.get("Architecture", ""))
+       
+
+        groups = {}
+        for idx in range(predictions_train.shape[0]):
+            architecture = archs[idx] if archs is not None and idx < len(archs) else ""
+            key = (architecture,)
+            groups.setdefault(key, []).append(idx)
+
+        group_scores = []
+        for key, idxs in groups.items():
+            subset = predictions_train[idxs, ...]
+            sc = _score_for_subset(subset)
+            group_scores.append(sc)
+
+        if len(group_scores) == 0:
+            print("No groups found; falling back to default")
+            return get_disagreement_scores(predictions_train, n_guiding_models, disagreement_type, protocol="default", gt=gt)
+
+        group_scores = np.stack(group_scores, axis=0)
+        scores_per_sample = group_scores.mean(axis=0)
+        print("MEAN DISAGREEMENT (group_arch_avg):", scores_per_sample.mean())
+        return scores_per_sample
+
+    # Group-by source/arch: pair-based protocols (find most similar pair within each group and average across groups)
+    elif protocol in ("group_source_pair_avg", "group_arch_pair_avg"):
+        names = None
+        archs = None
+        
+        names = []
+        archs = []
+        with open(leaderboard_csv_path, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                names.append(row.get("Model", ""))
+                archs.append(row.get("Architecture", ""))
+        
+        groups = {}
+        for idx in range(predictions_train.shape[0]):
+            full_name = names[idx] if names is not None and idx < len(names) else ""
+            source = full_name.split("/")[0] if "/" in full_name else ""
+            architecture = archs[idx] if archs is not None and idx < len(archs) else ""
+            if protocol == "group_source_pair_avg":
+                key = (source,)
+            else:
+                key = (architecture,)
+            groups.setdefault(key, []).append(idx)
+
+        group_scores = []
+        for key, idxs in groups.items():
+            if len(idxs) < 2:
+                continue
+            pair = _most_similar_pair_from_indices(idxs)
+            if pair is None:
+                continue
+            subset = predictions_train[[pair[0], pair[1]], ...]
+            sc = _score_for_subset(subset)
+            group_scores.append(sc)
+
+        if len(group_scores) == 0:
+            print(f"No valid groups with pairs found for {protocol}; falling back to default")
+            return get_disagreement_scores(predictions_train, n_guiding_models, disagreement_type, protocol="default", gt=gt)
+
+        group_scores = np.stack(group_scores, axis=0)
+        scores_per_sample = group_scores.mean(axis=0)
+        print(f"MEAN DISAGREEMENT ({protocol} avg across groups):", scores_per_sample.mean())
+        return scores_per_sample
+
+    # Global: most similar pair across all models
+    elif protocol == "global_pair":
+        pair = _most_similar_pair_from_indices(list(range(predictions_train.shape[0])))
+        if pair is None:
+            print("Not enough models to form a pair; falling back to default")
+            return get_disagreement_scores(predictions_train, n_guiding_models, disagreement_type, protocol="default", gt=gt)
+        subset = predictions_train[[pair[0], pair[1]], ...]
+        scores_per_sample = _score_for_subset(subset)
+        print("MEAN DISAGREEMENT (global most-similar pair):", scores_per_sample.mean())
+        return scores_per_sample
+
+    # Global: top-K most similar pairs -> compute disagreement per pair and take per-sample MIN across pairs
+    elif protocol == "topk_pairs_min":
+        K = 5
+        pairs = _top_k_pairs(k=K)
+        if len(pairs) == 0:
+            print("No pairs found; falling back to default")
+            return get_disagreement_scores(predictions_train, n_guiding_models, disagreement_type, protocol="default")
+        pair_scores = []
+        for (i, j) in pairs:
+            subset = predictions_train[[i, j], ...]
+            sc = _score_for_subset(subset)
+            pair_scores.append(sc)
+        pair_scores = np.stack(pair_scores, axis=0)
+        scores_per_sample = pair_scores.min(axis=0)
+        print(f"MEAN DISAGREEMENT (top{K}_pairs_min):", scores_per_sample.mean())
+        return scores_per_sample
+
     else:
-        raise ValueError(f"Disagreement type {disagreement_type} not supported")
-    return scores_per_sample.numpy()
+        raise ValueError(f"Unknown disagreement protocol: {protocol}")
 
 
 def sample_by_disagreement(

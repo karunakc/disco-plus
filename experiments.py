@@ -78,6 +78,7 @@ def evaluate_scenarios(
     number_items=[10, 30, 60, 100],
     apply_softmax_to_predictions=True,
     disagreement_type="pds",
+    disagreement_protocol="default",
 ):
     """
     Evaluates scenarios by training and validating IRT models, then computing accuracies and updating results.
@@ -373,6 +374,7 @@ def evaluate_scenarios(
                 "sampling_names": sampling_names,
                 "predictions_train": predictions_train,
                 "disagreement_type": disagreement_type,
+                "disagreement_protocol": disagreement_protocol,
             },
             make_func=make_disagreement_scores_dict,
             cache_path=disagreement_scores_cache_path,
@@ -845,11 +847,15 @@ def make_disagreement_scores_dict(config, logger=None):
         sampling_names,
         predictions_train,
         disagreement_type,
+        disagreement_protocol,
     ) = (
         config["sampling_names"],
         config["predictions_train"],
         config["disagreement_type"],
+        config["disagreement_protocol"],
     )
+
+    leaderboard_csv_path =  "../benchmark_csvs/open-llm-leaderboard.csv"
     disagreement_scores_dict = {}
     for sampling_name in sampling_names:
         if not "disagreement" in sampling_name:
@@ -860,11 +866,15 @@ def make_disagreement_scores_dict(config, logger=None):
         else:
             n_guiding_models = None
         if not disagreement_key in disagreement_scores_dict:
+            # forward the requested protocol and leaderboard path so selection.get_disagreement_scores
+            # can optionally group models by (source, architecture)
             disagreement_scores_dict[
                 disagreement_key
             ] = get_disagreement_scores(
                 predictions_train,
                 n_guiding_models,
                 disagreement_type=disagreement_type,
+                protocol=disagreement_protocol,
+                leaderboard_csv_path=leaderboard_csv_path,
             )
     return disagreement_scores_dict

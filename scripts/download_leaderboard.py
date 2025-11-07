@@ -314,7 +314,7 @@ def download_helm_lite(lb_savepath):
     ), "lb_savepath must be None for helm_lite"
     df = pd.read_csv("./generating_data/download_helm/helm_lite.csv")
     tasks_list = list(df.Run)
-    template_url = f"https://storage.googleapis.com/crfm-helm-public/lite/benchmark_output/runs/{version_to_run}"
+    template_url = f"   /{version_to_run}"
     # save_dir = f"/llmthonskdir/felipe/helm/lite/{version_to_run}"
     save_dir = f"./data/downloaded_helm_lite/{version_to_run}"
     for tasks in [tasks_list]:
